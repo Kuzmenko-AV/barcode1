@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>QR → SKU → Штрихкод</title>
+  <style>
+    :root { --pad: 14px; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, "Noto Sans", "Helvetica Neue", sans-serif; background:#f7f7f8; color:#111; }
+    .container { max-width: 800px; margin: 0 auto; padding: var(--pad); }
+    header { display:flex; justify-content:space-between; align-items:center; padding: var(--pad) 0; }
+    h1 { font-size: 20px; margin: 0; }
+    .card { background:#fff; border:1px solid #e5e7eb; border-radius:16px; padding: var(--pad); margin-bottom: var(--pad); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+    .row { display:flex; gap: 8px; align-items:center; flex-wrap: wrap; }
+    label { font-size: 14px; color:#374151; }
+    input[type="file"], select, input[type="text"], button { font-size: 16px; padding: 10px 12px; border:1px solid #d1d5db; border-radius: 10px; background:#fff; }
+    button { border-color:#cbd5e1; background:#111; color:#fff; cursor:pointer; }
+    button.secondary { background:#f3f4f6; color:#111; }
+    .hint { color:#6b7280; font-size: 13px; }
+    .video-wrap { background:#000; border-radius: 14px; overflow: hidden; aspect-ratio: 16/9; border:1px solid #1f2937; }
+    video { width: 100%; height: 100%; object-fit: cover; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    .barcode-box { border:1px dashed #d1d5db; border-radius: 14px; padding: 16px; display:flex; align-items:center; justify-content:center; min-height: 140px; background:#fff; }
+    .footer { color:#6b7280; font-size:12px; padding-top:6px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>QR → SKU → Штрихкод</h1>
+    </header>
+
+    <section class="card">
+      <h2 style="font-size:16px;margin:0 0 8px 0;">1) Загрузите таблицу соответствий (CSV)</h2>
+      <p class="hint">CSV с колонками <span class="mono">sku</span> и <span class="mono">barcode</span>. Пример:<br>
+      <span class="mono">sku,barcode</span><br>
+      <span class="mono">ABC123,4601234567890</span></p>
+      <div class="row">
+        <input id="csv" type="file" accept=".csv,text/csv">
+        <span id="csvInfo" class="hint"></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 style="font-size:16px;margin:0 0 8px 0;">2) Сканирование QR-кода</h2>
+      <div class="row" style="margin-bottom:8px;">
+        <select id="cameraSelect"></select>
+        <button id="scanBtn">Сканировать</button>
+        <button id="torchBtn" class="secondary">Фонарь</button>
+        <button id="stopBtn" class="secondary">Стоп</button>
+      </div>
+      <div class="video-wrap"><video id="video" playsinline muted></video></div>
+      <p id="scanErr" class="hint" style="color:#b91c1c;margin-top:8px;"></p>
+      <p class="hint">Последний QR: <span id="lastQr" class="mono"></span></p>
+    </section>
+
+    <section class="card">
+      <h2 style="font-size:16px;margin:0 0 8px 0;">3) SKU и штрихкод</h2>
+      <div class="row" style="margin-bottom:8px;">
+        <label for="sku" style="width:100%;">SKU</label>
+        <input id="sku" type="text" placeholder="введите SKU вручную или сканируйте QR" style="flex:1;">
+      </div>
+      <p class="hint">Найденный штрихкод: <span id="barcodeVal" class="mono">—</span></p>
+      <div class="barcode-box"><svg id="barcodeSvg"></svg></div>
+      <div class="row" style="margin-top:8px;">
+        <button id="printBtn">Печать штрихкода</button>
+        <button id="clearBtn" class="secondary">Сброс</button>
+      </div>
+    </section>
+
+    <div class="footer">Подсказки: работает по HTTPS. Формат штрихкода — CODE128 (универсально).</div>
+  </div>
+
+  <!-- Libraries via CDN -->
+  <script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
+  <script src="https://unpkg.com/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
+  <script src="https://unpkg.com/@zxing/library@0.20.0/umd/index.min.js"></script>
+
+  <script>
+  (function(){
+    const video = document.getElementById('video');
+    const cameraSelect = document.getElementById('cameraSelect');
+    const scanBtn = document.getElementById('scanBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const torchBtn = document.getElementById('torchBtn');
+    const lastQrEl = document.getElementById('lastQr');
+    const scanErr = document.getElementById('scanErr');
+    const csvInput = document.getElementById('csv');
+    const csvInfo = document.getElementById('csvInfo');
+    const skuInput = document.getElementById('sku');
+    const bcVal = document.getElementById('barcodeVal');
+    const bcSvg = document.getElementById('barcodeSvg');
+    const printBtn = document.getElementById('printBtn');
+    const clearBtn = document.getElementById('clearBtn');
+
+    let mapping = {}; // sku -> barcode
+    let controls = null;
+    let torchOn = false;
+
+    async function listCameras() {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const vids = devices.filter(d => d.kind === 'videoinput');
+        cameraSelect.innerHTML = '';
+        vids.forEach((d, i) => {
+          const opt = document.createElement('option');
+          opt.value = d.deviceId;
+          opt.textContent = d.label || `Камера ${i+1}`;
+          cameraSelect.appendChild(opt);
+        });
+        const rear = vids.find(d => /back|rear|environment/i.test(d.label || ''));
+        if (rear) cameraSelect.value = rear.deviceId;
+      } catch (e) {
+        console.warn(e);
+      }
+    }
+
+    csvInput.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      Papa.parse(file, {
+        header: true,
+        skipEmptyLines: true,
+        encoding: 'utf-8',
+        complete: (res) => {
+          const map = {};
+          (res.data || []).forEach(row => {
+            const s = String(row['sku'] ?? row['SKU'] ?? row['Sku'] ?? '').trim();
+            const b = String(row['barcode'] ?? row['BARCODE'] ?? row['Barcode'] ?? '').trim();
+            if (s && b) map[s] = b;
+          });
+          mapping = map;
+          csvInfo.textContent = `Файл: ${file.name} • позиций: ${Object.keys(mapping).length}`;
+          onSkuChange();
+        },
+        error: (err) => {
+          csvInfo.textContent = 'Ошибка CSV: ' + (err?.message || 'неизвестно');
+        }
+      });
+    });
+
+    function extractSkuFromPayload(text) {
+      try {
+        const obj = JSON.parse(text);
+        const candidate = obj.sku || obj.SKU || obj.article || obj.art || obj.code;
+        if (candidate) return String(candidate);
+      } catch(_) {}
+      const parts = text.split(/[|;&\\n]/);
+      for (const p of parts) {
+        const kv = p.split(/[:=]/);
+        const k = (kv[0]||'').trim();
+        const v = (kv[1]||'').trim();
+        if (/^(sku|SKU|article|art|код|артикул)$/i.test(k)) return v;
+      }
+      return text.trim();
+    }
+
+    async function startScan() {
+      if (controls) return;
+      scanErr.textContent = '';
+      lastQrEl.textContent = '';
+      skuInput.value = '';
+
+      const codeReader = new ZXingBrowser.BrowserQRCodeReader();
+      controls = await codeReader.decodeFromVideoDevice(cameraSelect.value || undefined, video, (result, err, ctrls) => {
+        if (result) {
+          const text = result.getText();
+          lastQrEl.textContent = text;
+          skuInput.value = extractSkuFromPayload(text);
+          onSkuChange();
+          ctrls.stop();
+          controls = null;
+        }
+      });
+      if (torchOn) await setTorch(true);
+    }
+
+    function stopScan() {
+      if (controls) {
+        controls.stop();
+        controls = null;
+      }
+    }
+
+    async function setTorch(on) {
+      try {
+        const stream = video.srcObject;
+        const track = stream && stream.getVideoTracks && stream.getVideoTracks()[0];
+        const caps = track && track.getCapabilities && track.getCapabilities();
+        if (caps && 'torch' in caps) {
+          await track.applyConstraints({ advanced: [{ torch: on }] });
+          torchOn = on;
+          torchBtn.classList.toggle('secondary', !on);
+        }
+      } catch(e) {}
+    }
+
+    function renderBarcode(value) {
+      bcSvg.innerHTML = '';
+      if (!value) return;
+      try {
+        JsBarcode(bcSvg, value, { format: 'CODE128', displayValue: true, fontSize: 18, margin: 12, height: 90 });
+      } catch(e) {
+        bcVal.textContent = 'Ошибка генерации';
+      }
+    }
+
+    function onSkuChange() {
+      const sku = skuInput.value.trim();
+      const bc = sku && mapping[sku] ? mapping[sku] : '';
+      bcVal.textContent = bc || '—';
+      renderBarcode(bc);
+    }
+
+    skuInput.addEventListener('input', onSkuChange);
+    scanBtn.addEventListener('click', () => startScan().catch(e => {
+      scanErr.textContent = e?.message || 'Не удалось запустить камеру. Нужен HTTPS.';
+    }));
+    stopBtn.addEventListener('click', stopScan);
+    torchBtn.addEventListener('click', () => setTorch(!torchOn));
+    clearBtn.addEventListener('click', () => {
+      stopScan();
+      lastQrEl.textContent = '';
+      skuInput.value = '';
+      bcVal.textContent = '—';
+      bcSvg.innerHTML = '';
+      scanErr.textContent = '';
+    });
+
+    listCameras();
+  })();
+  </script>
+</body>
+</html>
